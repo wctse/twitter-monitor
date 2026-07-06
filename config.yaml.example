@@ -43,6 +43,10 @@ admin:
 
 error_alerts:
   enabled: true
+  scan_failure:
+    aggregate_enabled: true
+    daily_summary_hours: 24
+    outage_threshold_hours: 8
 
 data:
   db_path: "data/posts.db"

@@ -1,3 +1,4 @@
+import json
 import os
 import sqlite3
 
@@ -50,10 +51,38 @@ def init_db(db_path: str = _DB_PATH):
             created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
             UNIQUE(source_id, post_id, ticker_symbol)
         );
+        CREATE TABLE IF NOT EXISTS signal_ledger (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_system TEXT NOT NULL,
+            source_id TEXT,
+            source_name TEXT,
+            source_item_id TEXT NOT NULL,
+            source_item_url TEXT,
+            source_item_title TEXT,
+            published_at TEXT,
+            alert_sent_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            telegram_message_url TEXT,
+            telegram_chat_id TEXT,
+            telegram_message_id TEXT,
+            asset_symbol TEXT NOT NULL,
+            bias TEXT,
+            confidence REAL,
+            thesis TEXT,
+            summary TEXT,
+            timeframe TEXT,
+            price_target TEXT,
+            category TEXT,
+            raw_signal TEXT,
+            created_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
+            UNIQUE(source_system, source_item_id, asset_symbol, bias)
+        );
         CREATE INDEX IF NOT EXISTS idx_posts_source ON posts(source_id);
         CREATE INDEX IF NOT EXISTS idx_posts_published ON posts(published_at);
         CREATE INDEX IF NOT EXISTS idx_signal_tickers_symbol ON signal_tickers(ticker_symbol);
         CREATE INDEX IF NOT EXISTS idx_signal_tickers_published ON signal_tickers(published_at);
+        CREATE INDEX IF NOT EXISTS idx_signal_ledger_symbol ON signal_ledger(asset_symbol);
+        CREATE INDEX IF NOT EXISTS idx_signal_ledger_sent_at ON signal_ledger(alert_sent_at);
         """
     )
     conn.commit()
@@ -225,6 +254,94 @@ def has_recent_author_ticker_direction(
         return row is not None
     finally:
         conn.close()
+
+
+def record_signal_ledger(
+    source_system: str,
+    source_id: str,
+    source_name: str,
+    source_item_id: str,
+    source_item_url: str,
+    source_item_title: str,
+    published_at: str | None,
+    tickers: list[dict],
+    analysis: dict,
+    telegram_message_urls_by_symbol: dict[str, str | None] | None = None,
+    telegram_chat_id: str | None = None,
+    telegram_message_id: str | None = None,
+    category: str | None = None,
+    db_path: str = _DB_PATH,
+):
+    url_map = telegram_message_urls_by_symbol or {}
+    rows = []
+    raw_signal = json.dumps(analysis, ensure_ascii=False, sort_keys=True)
+    confidence = float(analysis.get("confidence", 0.0))
+    summary = str(analysis.get("summary", "") or "")
+    for ticker in tickers:
+        symbol = str(ticker.get("symbol", "") or "").strip().upper()
+        if not symbol:
+            continue
+        rows.append(
+            (
+                source_system,
+                source_id,
+                source_name,
+                source_item_id,
+                source_item_url,
+                source_item_title,
+                published_at,
+                url_map.get(symbol),
+                telegram_chat_id,
+                telegram_message_id,
+                symbol,
+                str(ticker.get("bias", "") or "").strip().lower(),
+                confidence,
+                str(ticker.get("thesis") or analysis.get("thesis") or ""),
+                summary,
+                str(ticker.get("timeframe") or analysis.get("timeframe") or ""),
+                str(ticker.get("price_target") or ""),
+                category or str(analysis.get("category", "") or ""),
+                raw_signal,
+            )
+        )
+    if not rows:
+        return
+    conn = _connect(db_path)
+    try:
+        conn.executemany(
+            """
+            INSERT INTO signal_ledger (
+                source_system, source_id, source_name, source_item_id, source_item_url,
+                source_item_title, published_at, telegram_message_url, telegram_chat_id,
+                telegram_message_id, asset_symbol, bias, confidence, thesis, summary,
+                timeframe, price_target, category, raw_signal
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(source_system, source_item_id, asset_symbol, bias) DO UPDATE SET
+                source_id = excluded.source_id,
+                source_name = excluded.source_name,
+                source_item_url = excluded.source_item_url,
+                source_item_title = excluded.source_item_title,
+                published_at = excluded.published_at,
+                alert_sent_at = CURRENT_TIMESTAMP,
+                telegram_message_url = excluded.telegram_message_url,
+                telegram_chat_id = excluded.telegram_chat_id,
+                telegram_message_id = excluded.telegram_message_id,
+                confidence = excluded.confidence,
+                thesis = excluded.thesis,
+                summary = excluded.summary,
+                timeframe = excluded.timeframe,
+                price_target = excluded.price_target,
+                category = excluded.category,
+                raw_signal = excluded.raw_signal,
+                updated_at = CURRENT_TIMESTAMP
+            """,
+            rows,
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
 
 
 def record_signal_tickers(

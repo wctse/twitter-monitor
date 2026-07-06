@@ -15,8 +15,10 @@ from db import (
     init_db,
     is_processed,
     mark_processed,
+    record_signal_ledger,
     record_signal_tickers,
 )
+from error_tracker import ScanErrorTracker
 from notifier import (
     send_error_alert,
     send_seed_report,
@@ -429,6 +431,20 @@ async def _process_posts(
                 telegram_message_urls_by_symbol=telegram_urls_by_symbol,
                 db_path=db_path,
             )
+            record_signal_ledger(
+                source_system="twitter",
+                source_id=source_id,
+                source_name=source_name,
+                source_item_id=post["post_id"],
+                source_item_url=post["post_url"],
+                source_item_title=post.get("title", "Untitled X post"),
+                published_at=post.get("published_at"),
+                tickers=tickers,
+                analysis=result,
+                telegram_message_urls_by_symbol=telegram_urls_by_symbol,
+                telegram_chat_id=str(target_channel_id) if target_channel_id is not None else None,
+                db_path=db_path,
+            )
     else:
         logger.info(
             "No signal (is_signal=%s, %.0f%%, %d ticker(s), %d post(s)): %s",
@@ -476,11 +492,19 @@ async def main():
 
     logger.info("Twitter monitor starting: %d source(s), poll every %ds", len(sources), poll_interval)
 
+    error_alerts_cfg = cfg.get("error_alerts", {})
+    scan_failure_cfg = error_alerts_cfg.get("scan_failure", {})
+    scan_error_tracker = ScanErrorTracker(
+        summary_window_hours=float(scan_failure_cfg.get("daily_summary_hours", 24)),
+        outage_threshold_hours=float(scan_failure_cfg.get("outage_threshold_hours", 8)),
+    )
+    aggregate_scan_failures = bool(scan_failure_cfg.get("aggregate_enabled", True))
+
     await analyzer.open()
     await x_client.open()
     try:
         while True:
-            error_alerts_enabled = bool(cfg.get("error_alerts", {}).get("enabled", True))
+            error_alerts_enabled = bool(error_alerts_cfg.get("enabled", True))
             for source in sources:
                 try:
                     await _scan_source(
@@ -497,12 +521,17 @@ async def main():
                 except Exception as e:
                     source_name = source.get("name") or source.get("username") or source.get("user_id") or "unknown"
                     logger.error("Scan failed for %s: %r", source_name, e, exc_info=True)
-                    if admin_chat_id and cfg.get("error_alerts", {}).get("enabled", True):
-                        await send_error_alert(bot, admin_chat_id, f"Scan failed for {source_name}: {e}")
+                    if admin_chat_id and error_alerts_enabled:
+                        if aggregate_scan_failures:
+                            alerts = scan_error_tracker.record_scan_failure(source_name, e)
+                            for message in alerts:
+                                await send_error_alert(bot, admin_chat_id, message)
+                        else:
+                            await send_error_alert(bot, admin_chat_id, f"Scan failed for {source_name}: {e}")
             logger.info("Scan complete. Sleeping %ds...", poll_interval)
             await asyncio.sleep(poll_interval)
     except Exception as e:
-        if admin_chat_id and cfg.get("error_alerts", {}).get("enabled", True):
+        if admin_chat_id and bool(error_alerts_cfg.get("enabled", True)):
             await send_error_alert(bot, admin_chat_id, f"Fatal monitor error: {e}")
         raise
     finally:
