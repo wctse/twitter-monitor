@@ -10,9 +10,15 @@ twitter:
       confidence_threshold: 0.7
 
 x:
+  # Primary: twitterapi.io
+  api_key: ""
+  base_url: "https://api.twitterapi.io"
+  # Telegram admin alert when twitterapi.io credits drop below this (100,000 credits = $1)
+  low_credit_alert_threshold: 200000
+  # Fallback: official X API, used only when twitterapi.io fails (leave empty to disable)
   bearer_token: ""
-  base_url: "https://api.x.com/2"
-  fallback_base_url: "https://api.twitter.com/2"
+  official_base_url: "https://api.x.com/2"
+  official_fallback_base_url: "https://api.twitter.com/2"
   max_results: 10
   exclude_retweets: true
   exclude_replies: true

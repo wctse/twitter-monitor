@@ -131,6 +131,46 @@ async def _maybe_alert(
             logger.error("Failed to send admin alert: %r", e)
 
 
+CREDITS_PER_USD = 100_000
+TWITTERAPI_DASHBOARD_URL = "https://twitterapi.io/dashboard"
+
+
+def _credit_alerts(state: dict, out_of_credits: bool, balance: int | None, threshold: int) -> list[str]:
+    """Return alerts for twitterapi.io credit state changes; `state` remembers what was already reported."""
+    messages = []
+    if out_of_credits and not state.get("out"):
+        messages.append(
+            "twitterapi.io is OUT OF CREDITS (HTTP 402) and was not auto-recharged. "
+            f"Falling back to the official X API if a bearer token is configured. Top up: {TWITTERAPI_DASHBOARD_URL}"
+        )
+    elif not out_of_credits and state.get("out"):
+        messages.append("twitterapi.io credits restored; requests are succeeding again.")
+    state["out"] = out_of_credits
+
+    if balance is not None:
+        low = balance < threshold
+        if low and not state.get("low") and not out_of_credits:
+            messages.append(
+                f"twitterapi.io credits low: {balance:,} left (~${balance / CREDITS_PER_USD:.2f}), "
+                f"below the {threshold:,} alert threshold. Auto-recharge may have failed. Check {TWITTERAPI_DASHBOARD_URL}"
+            )
+        elif not low and state.get("low"):
+            messages.append(f"twitterapi.io credits topped up: {balance:,} (~${balance / CREDITS_PER_USD:.2f}).")
+        state["low"] = low
+    return messages
+
+
+async def _check_twitterapi_credits(x_client: XAPIClient, state: dict, threshold: int) -> list[str]:
+    balance = None
+    try:
+        balance = await x_client.get_twitterapi_credits()
+    except Exception as e:
+        logger.warning("Could not read twitterapi.io credit balance: %r", e)
+    if balance is not None:
+        logger.info("twitterapi.io credits remaining: %d", balance)
+    return _credit_alerts(state, x_client.twitterapi_out_of_credits, balance, threshold)
+
+
 async def _scan_source(
     x_client: XAPIClient,
     source_cfg: dict,
@@ -463,9 +503,10 @@ async def main():
     llm_cfg = _build_llm_config(cfg, config_path)
 
     x_cfg = dict(cfg.get("x", {}))
+    x_cfg["api_key"] = x_cfg.get("api_key") or os.getenv("TWITTERAPI_IO_KEY") or ""
     x_cfg["bearer_token"] = x_cfg.get("bearer_token") or os.getenv("X_BEARER_TOKEN") or os.getenv("TWITTER_BEARER_TOKEN") or ""
-    if not x_cfg["bearer_token"]:
-        logger.error("X API bearer token is missing. Set x.bearer_token or X_BEARER_TOKEN.")
+    if not x_cfg["api_key"] and not x_cfg["bearer_token"]:
+        logger.error("No X data source configured. Set x.api_key / TWITTERAPI_IO_KEY (twitterapi.io) and/or x.bearer_token / X_BEARER_TOKEN (official fallback).")
         return
 
     db_path = os.path.expanduser(cfg.get("data", {}).get("db_path", "data/posts.db"))
@@ -499,6 +540,8 @@ async def main():
         outage_threshold_hours=float(scan_failure_cfg.get("outage_threshold_hours", 8)),
     )
     aggregate_scan_failures = bool(scan_failure_cfg.get("aggregate_enabled", True))
+    credit_alert_threshold = int(x_cfg.get("low_credit_alert_threshold", 2 * CREDITS_PER_USD))
+    credit_alert_state: dict = {}
 
     await analyzer.open()
     await x_client.open()
@@ -528,6 +571,9 @@ async def main():
                                 await send_error_alert(bot, admin_chat_id, message)
                         else:
                             await send_error_alert(bot, admin_chat_id, f"Scan failed for {source_name}: {e}")
+            for message in await _check_twitterapi_credits(x_client, credit_alert_state, credit_alert_threshold):
+                logger.warning(message)
+                await _maybe_alert(bot, admin_chat_id, error_alerts_enabled, message)
             logger.info("Scan complete. Sleeping %ds...", poll_interval)
             await asyncio.sleep(poll_interval)
     except Exception as e:
