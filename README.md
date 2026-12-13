@@ -6,7 +6,7 @@ Polls configured X/Twitter accounts through [twitterapi.io](https://twitterapi.i
 
 1. Poll each configured account on an interval
 2. Resolve usernames to X user IDs through `/twitter/user/info`
-3. Fetch recent posts from `/twitter/user/last_tweets`
+3. Fetch recent posts: `/twitter/user/last_tweets` on the first poll after start, then `/twitter/tweet/advanced_search` (`from:<user> since_time:<previous poll - x.search_overlap_seconds>`), which is billed only for new tweets; search errors fall back to `last_tweets`
 4. Seed existing posts on first run to avoid historical floods
 5. Analyze only new posts with the configured LLM
 6. Forward to Telegram only when `is_signal == true`, confidence meets threshold, and at least one ticker is present

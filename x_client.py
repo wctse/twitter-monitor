@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import time
 from datetime import datetime, timezone
 
 import aiohttp
@@ -25,8 +26,12 @@ class TwitterAPIIOClient:
         self.retry_max_attempts = max(1, int(cfg.get("retry_max_attempts", 3)))
         self.retry_backoff_base_seconds = float(cfg.get("retry_backoff_base_seconds", 1.0))
         self.retry_backoff_max_seconds = float(cfg.get("retry_backoff_max_seconds", 8.0))
+        # Re-search this far before the previous poll, so tweets that reach X search late are still caught.
+        self.search_overlap_seconds = int(cfg.get("search_overlap_seconds", 600))
+        self.search_max_pages = max(1, int(cfg.get("search_max_pages", 3)))
         self._session: aiohttp.ClientSession | None = None
         self._user_cache: dict[str, dict] = {}
+        self._last_poll_started: dict[str, float] = {}
 
     async def open(self, connector: aiohttp.BaseConnector | None = None):
         timeout = aiohttp.ClientTimeout(connect=10, sock_read=30)
@@ -74,6 +79,29 @@ class TwitterAPIIOClient:
         return normalized
 
     async def fetch_recent_posts(self, user_id: str) -> list[dict]:
+        """Newest-first posts. After the first poll, only searches for tweets since the previous poll:
+        last_tweets bills a full 20-tweet page every call, while an empty search costs the 15-credit minimum."""
+        started = time.time()
+        previous = self._last_poll_started.get(user_id)
+        username = self._username_for(user_id)
+
+        tweets = None
+        if previous is not None and username:
+            since_time = int(previous) - self.search_overlap_seconds
+            try:
+                tweets = await self._search_since(username, since_time)
+            except Exception as e:
+                if isinstance(e, aiohttp.ClientResponseError) and e.status == 402:
+                    raise
+                logger.warning("twitterapi.io search failed for @%s (%r); using last_tweets instead", username, e)
+
+        if tweets is None:
+            tweets = (await self._last_tweets(user_id))[: max(1, self.max_results)]
+
+        self._last_poll_started[user_id] = started
+        return [self._normalize_post(item, user_id) for item in tweets]
+
+    async def _last_tweets(self, user_id: str) -> list[dict]:
         params = {
             "userId": user_id,
             "includeReplies": "false" if self.exclude_replies else "true",
@@ -81,10 +109,29 @@ class TwitterAPIIOClient:
         payload = await self._get_json("/twitter/user/last_tweets", params=params)
         data = payload.get("data")
         tweets = data.get("tweets") if isinstance(data, dict) else None
+        return self._keep_wanted(tweets)
+
+    async def _search_since(self, username: str, since_time: int) -> list[dict]:
+        query = f"from:{username} since_time:{since_time}"
+        if self.exclude_replies:
+            query += " -filter:replies"
+        tweets: list[dict] = []
+        cursor = ""
+        for _ in range(self.search_max_pages):
+            payload = await self._get_json(
+                "/twitter/tweet/advanced_search",
+                params={"query": query, "queryType": "Latest", "cursor": cursor},
+            )
+            tweets.extend(self._keep_wanted(payload.get("tweets")))
+            cursor = str(payload.get("next_cursor") or "")
+            if not payload.get("has_next_page") or not cursor:
+                break
+        return tweets
+
+    def _keep_wanted(self, tweets) -> list[dict]:
         if not isinstance(tweets, list):
             return []
-
-        posts = []
+        kept = []
         for item in tweets:
             if not isinstance(item, dict) or not item.get("id"):
                 continue
@@ -92,8 +139,14 @@ class TwitterAPIIOClient:
                 continue
             if self.exclude_replies and item.get("isReply"):
                 continue
-            posts.append(self._normalize_post(item, user_id))
-        return posts[: max(1, self.max_results)]
+            kept.append(item)
+        return kept
+
+    def _username_for(self, user_id: str) -> str:
+        for user in self._user_cache.values():
+            if user.get("id") == user_id and user.get("username"):
+                return str(user["username"])
+        return ""
 
     def _normalize_post(self, item: dict, user_id: str) -> dict:
         post_id = str(item.get("id") or "")

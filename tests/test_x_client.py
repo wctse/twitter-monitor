@@ -222,3 +222,98 @@ def test_get_credit_balance_reads_recharge_credits():
     client._get_json = fake_get_json
     assert asyncio.run(client.get_credit_balance()) == 123456
     assert asyncio.run(XAPIClient({"bearer_token": "t"}).get_twitterapi_credits()) is None
+
+
+def _search_client(responses, **cfg):
+    client = TwitterAPIIOClient({"api_key": "k", **cfg})
+    client._user_cache["id:123"] = {"id": "123", "username": "example", "name": "Ex"}
+    calls = []
+
+    async def fake_get_json(path, params=None, allow_error_status=False):
+        calls.append((path, dict(params or {})))
+        r = responses[path].pop(0) if isinstance(responses[path], list) else responses[path]
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    client._get_json = fake_get_json
+    return client, calls
+
+
+TIMELINE = {"status": "success", "data": {"tweets": [{"id": "1", "text": "old"}]}}
+
+
+def test_first_poll_uses_timeline_then_searches_since_previous_poll():
+    client, calls = _search_client(
+        {
+            "/twitter/user/last_tweets": TIMELINE,
+            "/twitter/tweet/advanced_search": {"tweets": [{"id": "2", "text": "new"}], "has_next_page": False},
+        },
+        search_overlap_seconds=600,
+    )
+
+    assert [p["post_id"] for p in asyncio.run(client.fetch_recent_posts("123"))] == ["1"]
+    first_started = client._last_poll_started["123"]
+    assert [p["post_id"] for p in asyncio.run(client.fetch_recent_posts("123"))] == ["2"]
+
+    path, params = calls[1]
+    assert path == "/twitter/tweet/advanced_search"
+    assert params["queryType"] == "Latest"
+    assert params["query"] == f"from:example since_time:{int(first_started) - 600} -filter:replies"
+
+
+def test_search_follows_pages_and_omits_reply_filter_when_replies_wanted():
+    client, calls = _search_client(
+        {
+            "/twitter/user/last_tweets": TIMELINE,
+            "/twitter/tweet/advanced_search": [
+                {"tweets": [{"id": "3"}], "has_next_page": True, "next_cursor": "c1"},
+                {"tweets": [{"id": "2"}], "has_next_page": False, "next_cursor": ""},
+            ],
+        },
+        exclude_replies=False,
+    )
+    client._last_poll_started["123"] = 1_000_000
+
+    posts = asyncio.run(client.fetch_recent_posts("123"))
+
+    assert [p["post_id"] for p in posts] == ["3", "2"]
+    assert [c[1]["cursor"] for c in calls] == ["", "c1"]
+    assert "-filter:replies" not in calls[0][1]["query"]
+
+
+def test_search_failure_falls_back_to_timeline():
+    client, calls = _search_client(
+        {
+            "/twitter/user/last_tweets": TIMELINE,
+            "/twitter/tweet/advanced_search": [RuntimeError("search down")],
+        }
+    )
+    client._last_poll_started["123"] = 1_000_000
+
+    assert [p["post_id"] for p in asyncio.run(client.fetch_recent_posts("123"))] == ["1"]
+    assert [c[0] for c in calls] == ["/twitter/tweet/advanced_search", "/twitter/user/last_tweets"]
+
+
+def test_search_402_is_raised_not_retried_on_timeline():
+    client, calls = _search_client(
+        {
+            "/twitter/user/last_tweets": TIMELINE,
+            "/twitter/tweet/advanced_search": [_http_error(402)],
+        }
+    )
+    client._last_poll_started["123"] = 1_000_000
+
+    with pytest.raises(Exception):
+        asyncio.run(client.fetch_recent_posts("123"))
+    assert [c[0] for c in calls] == ["/twitter/tweet/advanced_search"]
+    assert client._last_poll_started["123"] == 1_000_000
+
+
+def test_unknown_username_keeps_using_timeline():
+    client, calls = _search_client({"/twitter/user/last_tweets": TIMELINE})
+    client._user_cache.clear()
+    client._last_poll_started["123"] = 1_000_000
+
+    asyncio.run(client.fetch_recent_posts("123"))
+    assert [c[0] for c in calls] == ["/twitter/user/last_tweets"]
