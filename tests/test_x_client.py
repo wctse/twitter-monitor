@@ -317,3 +317,42 @@ def test_unknown_username_keeps_using_timeline():
 
     asyncio.run(client.fetch_recent_posts("123"))
     assert [c[0] for c in calls] == ["/twitter/user/last_tweets"]
+
+
+def test_official_lookup_and_timeline_after_primary_shutdown():
+    client = XAPIClient({"api_key": "primary", "bearer_token": "official"})
+    primary, official = client.clients
+    calls = []
+
+    async def gone(path, params=None, allow_error_status=False):
+        calls.append(path)
+        raise _http_error(410)
+
+    async def official_get(path, params=None):
+        calls.append(path)
+        if path == "/users/by/username/example":
+            return {"data": {"id": "123", "username": "example"}}
+        return {"data": [{"id": "456", "text": "post"}]}
+
+    primary._get_json = gone
+    official._get_json = official_get
+    user = asyncio.run(client.resolve_user({"username": "@example"}))
+    posts = asyncio.run(client.fetch_recent_posts(user["id"]))
+
+    assert [post["post_id"] for post in posts] == ["456"]
+    assert calls == [
+        "/twitter/user/info", "/users/by/username/example",
+        "/twitter/user/last_tweets", "/users/123/tweets",
+    ]
+    assert not client.twitterapi_out_of_credits
+
+
+def test_official_only_lookup_by_id():
+    client = OfficialXAPIClient({"bearer_token": "official"})
+
+    async def official_get(path, params=None):
+        assert path == "/users/123"
+        return {"data": {"id": "123", "username": "example"}}
+
+    client._get_json = official_get
+    assert asyncio.run(client.resolve_user({"user_id": "123"}))["username"] == "example"
