@@ -1,8 +1,9 @@
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
-from x_client import OfficialXAPIClient, TwitterAPIIOClient, XAPIClient, _make_title, _parse_created_at
+from x_client import OfficialXAPIClient, SocialDataClient, XAPIClient, _make_title
 
 
 def test_make_title_truncates_long_text():
@@ -11,87 +12,137 @@ def test_make_title_truncates_long_text():
     assert title.endswith("...")
 
 
-def test_parse_created_at_converts_to_iso_utc():
-    assert _parse_created_at("Tue Dec 10 07:00:30 +0000 2024") == "2024-12-10T07:00:30.000Z"
-    assert _parse_created_at(None) is None
+def _tweet(tweet_id, **fields):
+    return {"id_str": tweet_id, "full_text": f"tweet {tweet_id}", **fields}
 
 
-def test_normalize_post_maps_twitterapi_io_fields():
-    client = TwitterAPIIOClient({"api_key": "test"})
+def _social_client(responses, **cfg):
+    """SocialData client with a stubbed HTTP layer; `responses` are returned in order."""
+    client = SocialDataClient({"socialdata_api_key": "k", "retry_backoff_base_seconds": 0, **cfg})
+    client._session = object()
+    client._user_cache["id:123"] = {"id": "123", "username": "example", "name": "Ex"}
+    calls = []
 
-    post = client._normalize_post(
-        {
-            "id": "999",
-            "url": "https://x.com/example/status/999",
-            "text": "Long $NVDA because AI demand is strong",
-            "createdAt": "Thu Jan 01 00:00:00 +0000 2026",
-            "likeCount": 10,
-            "viewCount": 500,
-            "isQuote": True,
-            "quoted_tweet": {"id": "555"},
-        },
-        "123",
+    async def fake_request_json(path, params):
+        calls.append((path, params))
+        r = responses.pop(0)
+        if isinstance(r, Exception):
+            raise r
+        return r
+
+    client._request_json = fake_request_json
+    return client, calls
+
+
+def test_normalize_post_maps_socialdata_fields():
+    client, _ = _social_client(
+        [
+            {
+                "tweets": [
+                    {
+                        "id_str": "999",
+                        "text": None,
+                        "full_text": "Long $NVDA because AI demand is strong",
+                        "tweet_created_at": "2026-01-01T00:00:00.000000Z",
+                        "favorite_count": 10,
+                        "views_count": 500,
+                        "in_reply_to_status_id_str": None,
+                        "is_quote_status": True,
+                        "quoted_status_id_str": "555",
+                        "retweeted_status": None,
+                    }
+                ],
+                "next_cursor": "c",
+            }
+        ]
     )
+
+    [post] = asyncio.run(client.fetch_recent_posts("123"))
 
     assert post["post_id"] == "999"
     assert post["post_url"] == "https://x.com/example/status/999"
-    assert post["title"] == "Long $NVDA because AI demand is strong"
-    assert post["published_at"] == "2026-01-01T00:00:00.000Z"
+    assert post["title"] == post["text"] == "Long $NVDA because AI demand is strong"
+    assert post["published_at"] == "2026-01-01T00:00:00.000000Z"
     assert post["metrics"]["like_count"] == 10
     assert post["metrics"]["impression_count"] == 500
     assert post["referenced_tweets"] == [{"type": "quoted", "id": "555"}]
 
 
-def test_normalize_post_falls_back_to_cached_username_for_url():
-    client = TwitterAPIIOClient({"api_key": "test"})
-    client._user_cache["id:123"] = {"id": "123", "username": "example", "name": "Example"}
-
-    post = client._normalize_post({"id": "999", "text": "hi"}, "123")
-
-    assert post["post_url"] == "https://x.com/example/status/999"
-    assert post["referenced_tweets"] == []
-
-
-def test_fetch_recent_posts_filters_retweets_and_replies():
-    client = TwitterAPIIOClient({"api_key": "test", "max_results": 10})
-    calls = []
-
-    async def fake_get_json(path, params=None, allow_error_status=False):
-        calls.append((path, params))
-        return {
-            "status": "success",
-            "data": {
+def test_fetch_filters_retweets_and_replies():
+    client, _ = _social_client(
+        [
+            {
                 "tweets": [
-                    {"id": "3", "text": "post"},
-                    {"id": "2", "text": "rt", "isRetweet": True},
-                    {"id": "1", "text": "reply", "isReply": True},
+                    _tweet("3"),
+                    _tweet("2", retweeted_status={"id_str": "9"}),
+                    _tweet("1", in_reply_to_status_id_str="8"),
                 ]
-            },
-        }
+            }
+        ]
+    )
+    assert [p["post_id"] for p in asyncio.run(client.fetch_recent_posts("123"))] == ["3"]
 
-    client._get_json = fake_get_json
+
+def test_first_poll_takes_latest_then_searches_since_previous_poll():
+    client, calls = _social_client(
+        [{"tweets": [_tweet("3"), _tweet("2"), _tweet("1")], "next_cursor": "c"}, {"tweets": []}],
+        max_results=2,
+        search_overlap_seconds=2700,
+    )
+
+    assert [p["post_id"] for p in asyncio.run(client.fetch_recent_posts("123"))] == ["3", "2"]
+    first_started = client._last_poll_started["123"]
+    assert asyncio.run(client.fetch_recent_posts("123")) == []
+
+    assert calls == [
+        ("/twitter/search", {"query": "from:example -filter:replies", "type": "Latest"}),
+        (
+            "/twitter/search",
+            {"query": f"from:example since_time:{int(first_started) - 2700} -filter:replies", "type": "Latest"},
+        ),
+    ]
+
+
+def test_search_follows_pages_until_empty_and_keeps_replies_when_wanted():
+    client, calls = _social_client(
+        [
+            {"tweets": [_tweet("3")], "next_cursor": "c1"},
+            {"tweets": [_tweet("2", in_reply_to_status_id_str="8")], "next_cursor": "c2"},
+            {"tweets": [], "next_cursor": "c3"},
+        ],
+        exclude_replies=False,
+        search_max_pages=5,
+    )
+    client._last_poll_started["123"] = 1_000_000
+
     posts = asyncio.run(client.fetch_recent_posts("123"))
 
-    assert [p["post_id"] for p in posts] == ["3"]
-    assert calls == [("/twitter/user/last_tweets", {"userId": "123", "includeReplies": "false"})]
+    assert [p["post_id"] for p in posts] == ["3", "2"]
+    assert [params.get("cursor") for _, params in calls] == [None, "c1", "c2"]
+    assert "-filter:replies" not in calls[0][1]["query"]
+
+
+def test_failed_search_keeps_previous_poll_time():
+    client, _ = _social_client([_http_error(402)])
+    client._last_poll_started["123"] = 1_000_000
+
+    with pytest.raises(Exception):
+        asyncio.run(client.fetch_recent_posts("123"))
+    assert client._last_poll_started["123"] == 1_000_000
 
 
 def test_resolve_user_by_username_and_unknown():
-    client = TwitterAPIIOClient({"api_key": "test"})
+    client, calls = _social_client(
+        [{"id_str": "77", "screen_name": "Someone", "name": "S"}, _http_error(404), _http_error(410)]
+    )
+    expected = {"id": "77", "username": "Someone", "name": "S"}
 
-    async def fake_get_json(path, params=None, allow_error_status=False):
-        if params["userName"] == "example":
-            return {"status": "success", "data": {"id": "123", "userName": "Example", "name": "Ex"}}
-        return {"status": "error", "msg": "user not found"}
-
-    client._get_json = fake_get_json
-
-    assert asyncio.run(client.resolve_user({"username": "@example"})) == {
-        "id": "123",
-        "username": "Example",
-        "name": "Ex",
-    }
+    assert asyncio.run(client.resolve_user({"username": "@someone"})) == expected
+    assert asyncio.run(client.resolve_user({"user_id": "77"})) == expected  # cached
     assert asyncio.run(client.resolve_user({"username": "nobody"})) is None
+    with pytest.raises(Exception):
+        asyncio.run(client.resolve_user({"username": "other"}))
+    assert calls[0][0] == "/twitter/user/someone"
 
 
 def test_official_client_normalizes_v2_post():
@@ -110,20 +161,20 @@ def test_xapiclient_requires_a_credential():
 
 
 def test_xapiclient_uses_only_configured_clients():
-    assert [type(c) for c in XAPIClient({"api_key": "k"}).clients] == [TwitterAPIIOClient]
+    assert [type(c) for c in XAPIClient({"socialdata_api_key": "k"}).clients] == [SocialDataClient]
     assert [type(c) for c in XAPIClient({"bearer_token": "t"}).clients] == [OfficialXAPIClient]
-    assert [type(c) for c in XAPIClient({"api_key": "k", "bearer_token": "t"}).clients] == [
-        TwitterAPIIOClient,
+    assert [type(c) for c in XAPIClient({"socialdata_api_key": "k", "bearer_token": "t"}).clients] == [
+        SocialDataClient,
         OfficialXAPIClient,
     ]
 
 
 def test_xapiclient_falls_back_to_official_on_primary_failure():
-    client = XAPIClient({"api_key": "k", "bearer_token": "t"})
+    client = XAPIClient({"socialdata_api_key": "k", "bearer_token": "t"})
     primary, fallback = client.clients
 
     async def primary_fetch(user_id):
-        raise RuntimeError("twitterapi.io down")
+        raise RuntimeError("SocialData down")
 
     async def fallback_fetch(user_id):
         return [{"post_id": "1"}]
@@ -134,8 +185,35 @@ def test_xapiclient_falls_back_to_official_on_primary_failure():
     assert asyncio.run(client.fetch_recent_posts("123")) == [{"post_id": "1"}]
 
 
+def test_fallback_resolves_and_fetches_through_the_official_client(caplog):
+    client = XAPIClient({"socialdata_api_key": "k", "bearer_token": "t"})
+    primary, fallback = client.clients
+    primary._session = fallback._session = object()
+    paths = []
+
+    async def primary_request(path, params):
+        raise _http_error(410)
+
+    async def fallback_request(base_url, path, params):
+        paths.append(path)
+        if path.endswith("/tweets"):
+            return {"data": [{"id": "1", "text": "hi"}]}
+        return {"data": {"id": "123", "username": "example", "name": "Ex"}}
+
+    primary._request_json = primary_request
+    fallback._request_json = fallback_request
+
+    user = asyncio.run(client.resolve_user({"username": "example"}))
+    posts = asyncio.run(client.fetch_recent_posts(user["id"]))
+    asyncio.run(fallback.resolve_user({"user_id": "456"}))
+
+    assert [p["post_id"] for p in posts] == ["1"]
+    assert paths == ["/users/by/username/example", "/users/123/tweets", "/users/456"]
+    assert "falling back" in caplog.text and "SECRET" not in caplog.text
+
+
 def test_xapiclient_skips_fallback_when_primary_succeeds():
-    client = XAPIClient({"api_key": "k", "bearer_token": "t"})
+    client = XAPIClient({"socialdata_api_key": "k", "bearer_token": "t"})
     primary, fallback = client.clients
 
     async def primary_fetch(user_id):
@@ -151,7 +229,7 @@ def test_xapiclient_skips_fallback_when_primary_succeeds():
 
 
 def test_xapiclient_raises_when_all_clients_fail():
-    client = XAPIClient({"api_key": "k", "bearer_token": "t"})
+    client = XAPIClient({"socialdata_api_key": "k", "bearer_token": "t"})
 
     async def boom(user_id):
         raise RuntimeError("down")
@@ -164,7 +242,7 @@ def test_xapiclient_raises_when_all_clients_fail():
 
 
 def test_xapiclient_shares_user_cache_across_clients():
-    client = XAPIClient({"api_key": "k", "bearer_token": "t"})
+    client = XAPIClient({"socialdata_api_key": "k", "bearer_token": "t"})
     primary, fallback = client.clients
     assert primary._user_cache is fallback._user_cache is client._user_cache
 
@@ -172,11 +250,11 @@ def test_xapiclient_shares_user_cache_across_clients():
 def _http_error(status):
     import aiohttp
 
-    return aiohttp.ClientResponseError(request_info=None, history=(), status=status, message="x")
+    return aiohttp.ClientResponseError(request_info=SimpleNamespace(real_url="https://api.test", headers={"Authorization": "Bearer SECRET"}), history=(), status=status, message="x")
 
 
 def test_xapiclient_flags_402_and_clears_on_success():
-    client = XAPIClient({"api_key": "k", "bearer_token": "t"})
+    client = XAPIClient({"socialdata_api_key": "k", "bearer_token": "t"})
     primary, fallback = client.clients
     responses = [_http_error(402), _http_error(500), [{"post_id": "p"}]]
 
@@ -193,15 +271,15 @@ def test_xapiclient_flags_402_and_clears_on_success():
     fallback.fetch_recent_posts = fallback_fetch
 
     asyncio.run(client.fetch_recent_posts("1"))
-    assert client.twitterapi_out_of_credits is True
+    assert client.socialdata_out_of_balance is True
     asyncio.run(client.fetch_recent_posts("1"))  # a non-402 failure keeps the flag
-    assert client.twitterapi_out_of_credits is True
+    assert client.socialdata_out_of_balance is True
     asyncio.run(client.fetch_recent_posts("1"))
-    assert client.twitterapi_out_of_credits is False
+    assert client.socialdata_out_of_balance is False
 
 
 def test_xapiclient_flags_402_without_fallback():
-    client = XAPIClient({"api_key": "k"})
+    client = XAPIClient({"socialdata_api_key": "k"})
 
     async def primary_fetch(user_id):
         raise _http_error(402)
@@ -209,111 +287,11 @@ def test_xapiclient_flags_402_without_fallback():
     client.clients[0].fetch_recent_posts = primary_fetch
     with pytest.raises(Exception):
         asyncio.run(client.fetch_recent_posts("1"))
-    assert client.twitterapi_out_of_credits is True
+    assert client.socialdata_out_of_balance is True
 
 
-def test_get_credit_balance_reads_recharge_credits():
-    client = TwitterAPIIOClient({"api_key": "k"})
-
-    async def fake_get_json(path, params=None, allow_error_status=False):
-        assert path == "/oapi/my/info"
-        return {"recharge_credits": 123456}
-
-    client._get_json = fake_get_json
-    assert asyncio.run(client.get_credit_balance()) == 123456
-    assert asyncio.run(XAPIClient({"bearer_token": "t"}).get_twitterapi_credits()) is None
-
-
-def _search_client(responses, **cfg):
-    client = TwitterAPIIOClient({"api_key": "k", **cfg})
-    client._user_cache["id:123"] = {"id": "123", "username": "example", "name": "Ex"}
-    calls = []
-
-    async def fake_get_json(path, params=None, allow_error_status=False):
-        calls.append((path, dict(params or {})))
-        r = responses[path].pop(0) if isinstance(responses[path], list) else responses[path]
-        if isinstance(r, Exception):
-            raise r
-        return r
-
-    client._get_json = fake_get_json
-    return client, calls
-
-
-TIMELINE = {"status": "success", "data": {"tweets": [{"id": "1", "text": "old"}]}}
-
-
-def test_first_poll_uses_timeline_then_searches_since_previous_poll():
-    client, calls = _search_client(
-        {
-            "/twitter/user/last_tweets": TIMELINE,
-            "/twitter/tweet/advanced_search": {"tweets": [{"id": "2", "text": "new"}], "has_next_page": False},
-        },
-        search_overlap_seconds=600,
-    )
-
-    assert [p["post_id"] for p in asyncio.run(client.fetch_recent_posts("123"))] == ["1"]
-    first_started = client._last_poll_started["123"]
-    assert [p["post_id"] for p in asyncio.run(client.fetch_recent_posts("123"))] == ["2"]
-
-    path, params = calls[1]
-    assert path == "/twitter/tweet/advanced_search"
-    assert params["queryType"] == "Latest"
-    assert params["query"] == f"from:example since_time:{int(first_started) - 600} -filter:replies"
-
-
-def test_search_follows_pages_and_omits_reply_filter_when_replies_wanted():
-    client, calls = _search_client(
-        {
-            "/twitter/user/last_tweets": TIMELINE,
-            "/twitter/tweet/advanced_search": [
-                {"tweets": [{"id": "3"}], "has_next_page": True, "next_cursor": "c1"},
-                {"tweets": [{"id": "2"}], "has_next_page": False, "next_cursor": ""},
-            ],
-        },
-        exclude_replies=False,
-    )
-    client._last_poll_started["123"] = 1_000_000
-
-    posts = asyncio.run(client.fetch_recent_posts("123"))
-
-    assert [p["post_id"] for p in posts] == ["3", "2"]
-    assert [c[1]["cursor"] for c in calls] == ["", "c1"]
-    assert "-filter:replies" not in calls[0][1]["query"]
-
-
-def test_search_failure_falls_back_to_timeline():
-    client, calls = _search_client(
-        {
-            "/twitter/user/last_tweets": TIMELINE,
-            "/twitter/tweet/advanced_search": [RuntimeError("search down")],
-        }
-    )
-    client._last_poll_started["123"] = 1_000_000
-
-    assert [p["post_id"] for p in asyncio.run(client.fetch_recent_posts("123"))] == ["1"]
-    assert [c[0] for c in calls] == ["/twitter/tweet/advanced_search", "/twitter/user/last_tweets"]
-
-
-def test_search_402_is_raised_not_retried_on_timeline():
-    client, calls = _search_client(
-        {
-            "/twitter/user/last_tweets": TIMELINE,
-            "/twitter/tweet/advanced_search": [_http_error(402)],
-        }
-    )
-    client._last_poll_started["123"] = 1_000_000
-
-    with pytest.raises(Exception):
-        asyncio.run(client.fetch_recent_posts("123"))
-    assert [c[0] for c in calls] == ["/twitter/tweet/advanced_search"]
-    assert client._last_poll_started["123"] == 1_000_000
-
-
-def test_unknown_username_keeps_using_timeline():
-    client, calls = _search_client({"/twitter/user/last_tweets": TIMELINE})
-    client._user_cache.clear()
-    client._last_poll_started["123"] = 1_000_000
-
-    asyncio.run(client.fetch_recent_posts("123"))
-    assert [c[0] for c in calls] == ["/twitter/user/last_tweets"]
+def test_get_balance_reads_balance_usd():
+    client, calls = _social_client([{"balance_usd": "12.34"}])
+    assert asyncio.run(client.get_balance_usd()) == 12.34
+    assert calls == [("/user/balance", {})]
+    assert asyncio.run(XAPIClient({"bearer_token": "t"}).get_socialdata_balance()) is None

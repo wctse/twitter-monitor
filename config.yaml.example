@@ -10,14 +10,15 @@ twitter:
       confidence_threshold: 0.7
 
 x:
-  # Primary: twitterapi.io
-  api_key: ""
-  base_url: "https://api.twitterapi.io"
-  # Telegram admin alert when twitterapi.io credits drop below this (100,000 credits = $1)
-  low_credit_alert_threshold: 200000
-  # After the first poll, search only for tweets newer than the previous poll minus this overlap
-  search_overlap_seconds: 600
-  # Fallback: official X API, used only when twitterapi.io fails (leave empty to disable)
+  # Primary: SocialData (https://socialdata.tools)
+  socialdata_api_key: ""
+  socialdata_base_url: "https://api.socialdata.tools"
+  # Telegram admin alert when the SocialData balance drops below this many USD
+  low_balance_alert_usd: 2
+  # After the first poll, search only for tweets newer than the previous poll minus this overlap.
+  # Keep it above 2x poll_interval_seconds so posts whose LLM analysis failed can be retried.
+  search_overlap_seconds: 2700
+  # Fallback: official X API, used only when SocialData fails (leave empty to disable)
   bearer_token: ""
   official_base_url: "https://api.x.com/2"
   official_fallback_base_url: "https://api.twitter.com/2"
